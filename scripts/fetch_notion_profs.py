@@ -41,6 +41,31 @@ _FRAIS_DEP_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Pattern : "Doit payer le prof 211.50 euros pour cette élève" — montant TOTAL
+# dû au prof pour la ligne (heures + déplacements). Variante acceptée :
+# "payer 211.50 euros au prof". Groupe 1 = montant, groupe 2 = devise (ou None).
+_TOTAL_PROF_PATTERNS = (
+    re.compile(
+        r"\bpayer\s+(?:le\s+|au\s+|à\s+|a\s+)?prof(?:esseur)?\s+"
+        r"(\d+(?:[.,]\d+)?)\s*(eur(?:os?)?|€|chf|francs?)?",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bpayer\s+(\d+(?:[.,]\d+)?)\s*(eur(?:os?)?|€|chf|francs?)?\s+"
+        r"(?:au|le|à|a)\s+prof",
+        re.IGNORECASE,
+    ),
+)
+
+# Détail des cours, ex "06/11 (2h), 18/11 (1h30)" : sert uniquement à vérifier
+# que la somme correspond à "Heures faites". Groupe 1 = heures, 2 = minutes.
+_HEURES_DETAIL_PATTERN = re.compile(r"\(\s*(\d+)\s*h\s*(\d{1,2})?", re.IGNORECASE)
+
+# Devises gérées de bout en bout (facture, lien Stripe, totaux de l'accueil).
+DEVISES_CLIENT = ("EUR", "CHF", "AED", "GBP")
+# La paie des profs ne sait verser qu'en euros ou en francs (recap_profs).
+DEVISES_PROF = ("EUR", "CHF")
+
 
 def _normalize_devise(raw, fallback):
     """Devise écrite dans "Détails heures" -> 'EUR' / 'CHF'.
@@ -55,6 +80,17 @@ def _normalize_devise(raw, fallback):
     return (fallback or "EUR").upper()
 
 
+def _parse_amount(match, fallback_devise):
+    """(montant, devise) d'un match montant/devise ; (0.0, None) si invalide."""
+    try:
+        amount = float(match.group(1).replace(",", "."))
+    except (TypeError, ValueError):
+        return 0.0, None
+    if amount <= 0:
+        return 0.0, None
+    return amount, _normalize_devise(match.group(2), fallback_devise)
+
+
 def parse_frais_deplacement(text, fallback_devise="EUR"):
     """Extrait (montant, devise) des frais de déplacement d'un texte libre.
 
@@ -63,25 +99,105 @@ def parse_frais_deplacement(text, fallback_devise="EUR"):
     m = _FRAIS_DEP_PATTERN.search(text or "")
     if not m:
         return 0.0, None
-    try:
-        amount = float(m.group(1).replace(",", "."))
-    except (TypeError, ValueError):
-        return 0.0, None
-    if amount <= 0:
-        return 0.0, None
-    return amount, _normalize_devise(m.group(2), fallback_devise)
+    return _parse_amount(m, fallback_devise)
 
 
-def strip_frais_deplacement(text):
-    """Retire la phrase "Ajouter X de frais de déplacement..." d'un texte libre.
-
-    Les frais de déplacement sont réservés à la paie du prof : ils ne doivent
-    jamais apparaître dans ce qu'on envoie à la famille (mail, facture).
+def parse_total_prof(text, fallback_devise="EUR"):
+    """Extrait (montant, devise) de "Doit payer le prof X" : total dû au prof
+    pour la ligne. Retourne (0.0, None) si rien n'est mentionné.
     """
-    cleaned = re.sub(
-        _FRAIS_DEP_PATTERN.pattern + r"[^.;\n]*[.;]?", "", text or "",
-        flags=re.IGNORECASE,
-    )
+    for pattern in _TOTAL_PROF_PATTERNS:
+        m = pattern.search(text or "")
+        if m:
+            return _parse_amount(m, fallback_devise)
+    return 0.0, None
+
+
+def parse_detail_heures(text):
+    """Durées "(2h)", "(1h30)" d'un détail de cours -> (nb_cours, total_heures)."""
+    found = _HEURES_DETAIL_PATTERN.findall(text or "")
+    return len(found), round(sum(int(h) + int(m or 0) / 60 for h, m in found), 4)
+
+
+def lire_details_heures(entry):
+    """Ce que le calcul retient de la colonne "Détails heures" d'une ligne Notion.
+
+    Supplément versé au prof en plus de heures × taux prof, jamais facturé à
+    la famille :
+      - "Doit payer le prof X" : X est le total de la ligne -> supplément
+        X − heures × taux (les déplacements, ex Romain Queille) ;
+      - sinon "Ajouter X de frais de déplacement" -> supplément X.
+    Une ligne à 0h ne donne rien (pas de cours = ni paie ni frais).
+
+    Retourne {"supplement", "devise", "libelle", "note", "alerte"} ; "note"
+    résume la lecture pour l'aperçu Notion de l'app, "alerte" signale une
+    incohérence à corriger dans Notion.
+    """
+    texte = entry.get("details_heures", "") or ""
+    heures = float(entry.get("heures_faites") or 0)
+    devise_prof = (entry.get("devise_prof") or "EUR").upper()
+    lecture = {"supplement": 0.0, "devise": devise_prof,
+               "libelle": "Frais de déplacement", "note": "", "alerte": False}
+    notes = []
+
+    if heures <= 0:
+        lecture["note"] = "0 h : ligne ignorée (ni paie ni frais)" if texte else ""
+        return lecture
+
+    montant_heures = round(float(entry.get("taux_horaire_prof") or 0) * heures, 2)
+    total, devise_total = parse_total_prof(texte, devise_prof)
+    frais, devise_frais = parse_frais_deplacement(texte, devise_prof)
+
+    if total > 0:
+        if devise_total != devise_prof:
+            lecture["alerte"] = True
+            notes.append(f"⚠️ « payer le prof {total:.2f} {devise_total} » non appliqué : "
+                         f"ce prof est payé en {devise_prof}")
+        else:
+            supplement = round(total - montant_heures, 2)
+            lecture["supplement"] = supplement
+            if supplement < 0:
+                lecture["libelle"] = "Ajustement"
+                lecture["alerte"] = True
+                notes.append(f"⚠️ Prof payé {total:.2f} {devise_prof}, moins que "
+                             f"heures × taux ({montant_heures:.2f})")
+            else:
+                notes.append(f"Prof payé {total:.2f} {devise_prof} = {montant_heures:.2f} "
+                             f"d'heures + {supplement:.2f} de déplacement")
+        if frais > 0:
+            notes.append("« Ajouter … de frais » ignoré : déjà compris dans le total")
+    elif frais > 0:
+        lecture["supplement"], lecture["devise"] = frais, devise_frais
+        notes.append(f"+ {frais:.2f} {devise_frais} de déplacement pour le prof")
+
+    nb_cours, heures_detail = parse_detail_heures(texte)
+    if nb_cours:
+        if abs(heures_detail - heures) < 0.01:
+            notes.append(f"Détail : {nb_cours} cours = {heures_detail:g} h ✓")
+        else:
+            lecture["alerte"] = True
+            notes.append(f"⚠️ Détail : {nb_cours} cours = {heures_detail:g} h, "
+                         f"mais Heures faites = {heures:g} h")
+
+    if texte and not notes:
+        notes.append("Note libre, non utilisée dans le calcul")
+    lecture["note"] = " · ".join(notes)
+    return lecture
+
+
+def strip_infos_prof(text):
+    """Retire de "Détails heures" ce qui ne concerne que la paie du prof
+    ("Ajouter X de frais de déplacement...", "Doit payer le prof X...").
+
+    Ces montants ne doivent jamais apparaître dans ce qu'on envoie à la
+    famille (mail, facture).
+    """
+    cleaned = text or ""
+    for pattern in (_FRAIS_DEP_PATTERN, *_TOTAL_PROF_PATTERNS):
+        cleaned = re.sub(
+            r"(?:\b(?:doit|il\s+faut|à)\s+)?" + pattern.pattern + r"[^.;\n]*[.;]?",
+            "", cleaned, flags=re.IGNORECASE,
+        )
     return re.sub(r"\s{2,}", " ", cleaned).strip(" ,;-\n")
 
 
@@ -365,17 +481,14 @@ def convert_notion_profs_to_families(entries, selected_profs=None):
             if _ct and not families[safe_id].get("notion_credit_text"):
                 families[safe_id]["notion_credit_text"] = _ct
 
-        # Frais de déplacement : parsing "Ajouter X euros de frais de déplacement"
-        # dans la colonne Notion "Détails heures". Leçon-supplément destinée
-        # UNIQUEMENT à la paie du prof (récap + fiche de paie PDF). Jamais
-        # facturée à la famille : "amount" reste à 0 (ni facture, ni lien
-        # Stripe, ni total famille) et le montant à verser au prof est porté
-        # par "fee_amount".
-        details_str = entry.get("details_heures", "") or ""
-        frais_amount, frais_devise = parse_frais_deplacement(
-            details_str, entry["devise_prof"]
-        )
-        if frais_amount > 0:
+        # Supplément prof lu dans "Détails heures" ("Ajouter X de frais de
+        # déplacement" ou "Doit payer le prof X", cf lire_details_heures).
+        # Leçon-supplément destinée UNIQUEMENT à la paie du prof (récap +
+        # fiche de paie PDF). Jamais facturée à la famille : "amount" reste à 0
+        # (ni facture, ni lien Stripe, ni total famille) et le montant à verser
+        # au prof est porté par "fee_amount".
+        lecture = lire_details_heures(entry)
+        if lecture["supplement"]:
             frais_lesson = {
                 "date": datetime.today().strftime("%d.%m.%Y"),
                 "time": "00:00",
@@ -383,7 +496,8 @@ def convert_notion_profs_to_families(entries, selected_profs=None):
                 "teacher": prof,
                 "duration_min": 0,
                 "amount": 0.0,
-                "fee_amount": frais_amount,
+                "fee_amount": lecture["supplement"],
+                "fee_label": lecture["libelle"],
                 "attendance_status": "Present",
                 "source": "notion_hors_tb",
                 "is_fee": True,
@@ -392,10 +506,10 @@ def convert_notion_profs_to_families(entries, selected_profs=None):
                 # notes "15 CHF", le prof touche 15 CHF même si sa ligne Notion
                 # est en EUR. La conversion vers l'EUR est faite par
                 # recap_profs, seul endroit qui dispose du taux de change.
-                "notion_devise_prof": frais_devise or entry["devise_prof"],
+                "notion_devise_prof": lecture["devise"],
                 "notion_devise_client": entry["devise_client"],
                 "notion_taux_client": 0,
-                "notion_details_heures": details_str,
+                "notion_details_heures": entry.get("details_heures", "") or "",
                 "notion_mois_label": entry.get("mois_label", ""),
             }
             families[safe_id]["lessons"].append(frais_lesson)

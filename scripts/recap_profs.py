@@ -40,6 +40,7 @@ ECB_SDMX_URL = "https://data-api.ecb.europa.eu/service/data/EXR/M.CHF.EUR.SP00.E
 # Hardcoded fallback (updated manually when needed)
 FALLBACK_CHF_EUR = 0.94  # ~approximate 2026 rate
 FALLBACK_AED_EUR = 0.25  # ~approximate 2026 rate (1 AED ≈ 0.25 EUR)
+FALLBACK_GBP_EUR = 1.15  # ~approximate 2026 rate (1 GBP ≈ 1.15 EUR)
 
 
 @lru_cache(maxsize=64)
@@ -119,6 +120,7 @@ def fetch_fx_rate(base_currency, target_currency="EUR", target_year=None, target
     fallback_key = f"{base_currency.upper()}_{target_currency.upper()}"
     fallbacks = {
         "AED_EUR": FALLBACK_AED_EUR,
+        "GBP_EUR": FALLBACK_GBP_EUR,
         "CHF_EUR": FALLBACK_CHF_EUR,
     }
     if fallback_key in fallbacks:
@@ -455,7 +457,7 @@ def compute_teacher_recap(
                         date_display_fee = lesson.get("date", "")
                     teacher_totals[t_name]["details"].append({
                         "date": date_display_fee,
-                        "student": "Frais de déplacement",
+                        "student": lesson.get("fee_label") or "Frais de déplacement",
                         "family_parent": parent,
                         "currency": currency_label,
                         "duration_min": 0,

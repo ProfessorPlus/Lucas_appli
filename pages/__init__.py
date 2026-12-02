@@ -28,7 +28,8 @@ from scripts.generate_prof_pdfs import generate_all_pdfs_to_bytes, generate_sing
 from scripts.create_payment_links_no_split import run_create_payment_links_no_split
 from scripts.no_prof_sync_stripe_notion import run_sync_stripe_notion_no_split
 from scripts.fetch_notion_profs import (
-    fetch_notion_profs, convert_notion_profs_to_families, strip_frais_deplacement,
+    fetch_notion_profs, convert_notion_profs_to_families, strip_infos_prof,
+    lire_details_heures, DEVISES_CLIENT, DEVISES_PROF,
 )
 from scripts.fetch_unpaid_notion import fetch_unpaid_n2, deactivate_old_payment_links
 from scripts.storage_manager import list_invoice_folders, load_invoice_folder, load_json as storage_load_json, save_json as storage_save_json
@@ -260,7 +261,8 @@ def _carole_details_heures(data):
 
     Détection par nom (robuste à la fusion Notion↔TutorBird qui écrase source),
     jamais la ligne d'une autre famille. Les mentions de frais de déplacement
-    sont retirées : elles concernent la paie du prof, pas la cliente.
+    et de montant dû au prof sont retirées : elles concernent la paie du prof,
+    pas la cliente.
     """
     for fam in (data or {}).values():
         _pname_lower = (fam.get("parent_name") or "").lower()
@@ -269,10 +271,36 @@ def _carole_details_heures(data):
         for L in fam.get("lessons", []):
             if L.get("source") != "notion_hors_tb":
                 continue
-            dh = strip_frais_deplacement(L.get("notion_details_heures", ""))
+            dh = strip_infos_prof(L.get("notion_details_heures", ""))
             if dh:
                 return dh
     return ""
+
+
+_ORDRE_DEVISES = ("CHF", "EUR", "AED", "GBP")
+
+
+def _sort_devises(devises):
+    """Ordre d'affichage stable : CHF, EUR, AED, GBP, puis les autres."""
+    return sorted(set(devises), key=lambda c: (
+        _ORDRE_DEVISES.index(c) if c in _ORDRE_DEVISES else len(_ORDRE_DEVISES), c))
+
+
+def _fmt_devise(amount, currency, decimals=2):
+    """'1,234.50 €' pour l'euro, '1,234.50 GBP' pour les autres devises."""
+    return f"{amount:,.{decimals}f} {'€' if currency == 'EUR' else currency}"
+
+
+def _eur_rate(currency):
+    """(taux vers EUR, source) : le CHF au taux habituel de l'app, les autres
+    devises (AED, GBP…) au taux moyen du mois précédent via fetch_fx_rate."""
+    from scripts.recap_profs import fetch_chf_eur_rate, fetch_fx_rate
+    currency = (currency or "").upper()
+    if currency == "EUR":
+        return 1.0, "EUR direct"
+    if currency == "CHF":
+        return fetch_chf_eur_rate()
+    return fetch_fx_rate(currency, "EUR")
 
 
 def page_accueil(ctx):
@@ -295,9 +323,9 @@ def page_accueil(ctx):
     from scripts.update_notion import normalize_name
     euro_parents = {normalize_name(n) for n in familles_euros} if familles_euros else set()
     
-    total_chf = 0
-    total_eur = 0
-    total_aed = 0
+    # Montants par devise dans un dict ouvert : une devise non prévue n'est
+    # plus comptée comme du CHF (bug historique : AED, puis GBP).
+    totals_by_cur = {}
     if data:
         for fam in data.values():
             parent = fam.get("parent_name") or fam.get("family_name") or ""
@@ -306,58 +334,35 @@ def page_accueil(ctx):
             currency = (fam.get("currency") or "").upper()
             if not currency:
                 currency = "EUR" if normalize_name(parent) in euro_parents else "CHF"
-            if currency == "EUR":
-                total_eur += amount
-            elif currency == "AED":
-                total_aed += amount
-            else:
-                total_chf += amount
-    
+            totals_by_cur[currency] = totals_by_cur.get(currency, 0) + amount
+    devises_presentes = _sort_devises(c for c, a in totals_by_cur.items() if a > 0)
+
     # ====================================================================
     # CA total équivalent EUR — UNE seule source de vérité pour À facturer + Net EUR
     # (Bug historique : Net EUR ignorait AED → divergence avec À facturer.)
     # ====================================================================
     ca_total_eur = None
-    # Variables utilisées par l'expander 'Détail du calcul Net' ci-dessous.
-    _fx_chf = None
-    _fx_chf_src = ""
-    _fx_aed = None
-    _fx_aed_src = ""
+    # {devise: (taux, source)} — utilisé par l'expander 'Détail du calcul Net'.
+    _fx_by_cur = {}
     try:
-        from scripts.recap_profs import fetch_chf_eur_rate, fetch_fx_rate
-        _eur_equiv = total_eur
-        if total_chf > 0:
-            _fx_chf, _fx_chf_src = fetch_chf_eur_rate()
-            _eur_equiv += total_chf * _fx_chf
-        if total_aed > 0:
-            _fx_aed, _fx_aed_src = fetch_fx_rate("AED", "EUR")
-            _eur_equiv += total_aed * _fx_aed
+        _eur_equiv = 0.0
+        for _cur in devises_presentes:
+            _fx_by_cur[_cur] = _eur_rate(_cur)
+            _eur_equiv += totals_by_cur[_cur] * _fx_by_cur[_cur][0]
         ca_total_eur = _eur_equiv
     except Exception as _e:
         print(f"⚠️ Erreur calcul CA EUR équivalent: {_e}")
 
-    has_multiple = sum(1 for t in (total_eur, total_chf, total_aed) if t > 0) > 1
-    if has_multiple:
-        parts = []
-        if total_chf > 0:
-            parts.append(f"{total_chf:,.0f} CHF")
-        if total_eur > 0:
-            parts.append(f"{total_eur:,.0f} €")
-        if total_aed > 0:
-            parts.append(f"{total_aed:,.0f} AED")
-        amount_display = " + ".join(parts)
+    if len(devises_presentes) > 1:
+        amount_display = " + ".join(_fmt_devise(totals_by_cur[c], c, 0) for c in devises_presentes)
         amount_sub = f"≈ {ca_total_eur:,.0f} € total" if ca_total_eur else ""
         amount_size = "font-size: 1.1rem;"
-    elif total_eur > 0:
-        amount_display = f"{total_eur:,.0f} €"
-        amount_sub = ""
-        amount_size = ""
-    elif total_aed > 0:
-        amount_display = f"{total_aed:,.0f} AED"
+    elif devises_presentes:
+        amount_display = _fmt_devise(totals_by_cur[devises_presentes[0]], devises_presentes[0], 0)
         amount_sub = ""
         amount_size = ""
     else:
-        amount_display = f"{total_chf:,.0f} CHF"
+        amount_display = "0 CHF"
         amount_sub = ""
         amount_size = ""
 
@@ -415,32 +420,25 @@ def page_accueil(ctx):
     if _breakdown_net_eur is not None:
         with st.expander("🔍 Détail du calcul Net (transparence)", expanded=False):
             st.markdown("**1. CA par devise (avant conversion)**")
-            c1, c2, c3 = st.columns(3)
-            with c1:
-                st.metric("EUR", f"{total_eur:,.2f} €")
-            with c2:
-                st.metric("CHF", f"{total_chf:,.2f} CHF")
-            with c3:
-                st.metric("AED", f"{total_aed:,.2f} AED")
+            _devises_affichees = _sort_devises(set(devises_presentes) | {"EUR", "CHF"})
+            for _col, _cur in zip(st.columns(len(_devises_affichees)), _devises_affichees):
+                with _col:
+                    st.metric(_cur, _fmt_devise(totals_by_cur.get(_cur, 0), _cur))
 
             st.markdown("**2. Conversion → EUR**")
-            lines = [f"- {total_eur:,.2f} € (EUR direct)"]
-            if total_chf > 0:
-                if _fx_chf is not None:
+            lines = [f"- {totals_by_cur.get('EUR', 0):,.2f} € (EUR direct)"]
+            for _cur in devises_presentes:
+                if _cur == "EUR":
+                    continue
+                _amt = totals_by_cur[_cur]
+                if _cur in _fx_by_cur and _fx_by_cur[_cur][0]:
+                    _rate, _src = _fx_by_cur[_cur]
                     lines.append(
-                        f"- {total_chf:,.2f} CHF × {_fx_chf:.6f} = "
-                        f"**{total_chf * _fx_chf:,.2f} €** _(taux : {_fx_chf_src})_"
+                        f"- {_amt:,.2f} {_cur} × {_rate:.6f} = "
+                        f"**{_amt * _rate:,.2f} €** _(taux : {_src})_"
                     )
                 else:
-                    lines.append(f"- {total_chf:,.2f} CHF (taux indisponible)")
-            if total_aed > 0:
-                if _fx_aed is not None:
-                    lines.append(
-                        f"- {total_aed:,.2f} AED × {_fx_aed:.6f} = "
-                        f"**{total_aed * _fx_aed:,.2f} €** _(taux : {_fx_aed_src})_"
-                    )
-                else:
-                    lines.append(f"- {total_aed:,.2f} AED (taux indisponible)")
+                    lines.append(f"- {_amt:,.2f} {_cur} (taux indisponible)")
             st.markdown("\n".join(lines))
             st.markdown(f"**CA total : `{ca_total_eur:,.2f} €`**")
 
@@ -739,9 +737,22 @@ def page_extract(ctx):
         if notion_entries:
             st.success(f"✅ **{len(notion_entries)}** entrée(s) trouvée(s) dans Notion")
             
-            # Afficher le tableau
+            # Afficher le tableau, avec ce que le calcul retient de la colonne
+            # "Détails heures" (texte libre) : on voit tout de suite un frais
+            # ou un total prof mal écrit, au lieu de le découvrir sur la paie.
             table_data = []
+            alertes = []
             for e in notion_entries:
+                lecture = lire_details_heures(e)
+                ligne = f"{e['famille']} / {e['professeur']}"
+                if lecture["alerte"]:
+                    alertes.append(f"**{ligne}** : {lecture['note']}")
+                if e["heures_faites"] > 0 and e["devise_client"] not in DEVISES_CLIENT:
+                    alertes.append(f"**{ligne}** : devise client « {e['devise_client']} » non gérée "
+                                   f"(attendu : {', '.join(DEVISES_CLIENT)})")
+                if e["heures_faites"] > 0 and e["devise_prof"] not in DEVISES_PROF:
+                    alertes.append(f"**{ligne}** : devise prof « {e['devise_prof']} » non gérée "
+                                   f"(la paie ne sait verser qu'en {' ou '.join(DEVISES_PROF)})")
                 table_data.append({
                     "Famille": e["famille"],
                     "Professeur": e["professeur"],
@@ -750,8 +761,11 @@ def page_extract(ctx):
                     "Taux client": f"{e['taux_horaire_client']} {e['devise_client']}",
                     "Taux prof": f"{e['taux_horaire_prof']} {e['devise_prof']}",
                     "Total client": f"{e['taux_horaire_client'] * e['heures_faites']:.0f} {e['devise_client']}",
+                    "Lecture des détails": lecture["note"],
                 })
-            
+
+            if alertes:
+                st.warning("⚠️ **À corriger dans Notion avant de lancer l'extraction :**\n\n- " + "\n- ".join(alertes))
             st.dataframe(table_data, hide_index=True, use_container_width=True)
             
             # Sélection des profs
@@ -879,7 +893,7 @@ def page_extract(ctx):
             # Calculer le net EUR (CA total EUR - part profs)
             net_msg = ""
             try:
-                from scripts.recap_profs import compute_teacher_recap, fetch_fx_rate, fetch_chf_eur_rate
+                from scripts.recap_profs import compute_teacher_recap
                 _data_for_net = ctx["load_extracted_data"]()
                 _secrets = ctx["load_secrets"]() if callable(ctx.get("load_secrets")) else None
                 _familles_euros = ctx["load_familles_euros"]() if callable(ctx.get("load_familles_euros")) else []
@@ -898,18 +912,10 @@ def page_extract(ctx):
                     )
                     _profs_total_eur = _recap.get("grand_total", 0)
                     
-                    # Convertir le CA total en EUR
-                    _chf_eur_rate, _ = fetch_chf_eur_rate()
-                    _aed_eur_rate, _ = fetch_fx_rate("AED", "EUR")
-                    _ca_eur = 0
-                    for cur, amt in amounts_by_currency.items():
-                        cur_up = cur.upper()
-                        if cur_up == "EUR":
-                            _ca_eur += amt
-                        elif cur_up == "CHF":
-                            _ca_eur += amt * _chf_eur_rate
-                        elif cur_up == "AED":
-                            _ca_eur += amt * _aed_eur_rate
+                    # Convertir le CA total en EUR (toutes devises, GBP compris)
+                    _ca_eur = sum(
+                        amt * _eur_rate(cur)[0] for cur, amt in amounts_by_currency.items() if amt
+                    )
                     
                     _net_eur = _ca_eur - _profs_total_eur
                     net_msg = f"\n            - 💶 **Net : {_net_eur:,.2f} €** (CA {_ca_eur:,.2f} € − Profs {_profs_total_eur:,.2f} €)"
@@ -931,41 +937,32 @@ def page_extract(ctx):
                         _parent = _fam.get("parent_name", "")
                         _is_euro_family = _parent.lower().strip() in _euro_parents_norm
                         
-                        _eur_part = 0.0
-                        _chf_part = 0.0
-                        _aed_part = 0.0
-                        
+                        _parts = {}
+
                         for _lesson in _fam.get("lessons", []):
                             _amt = float(_lesson.get("amount") or 0)
                             if _amt == 0:
                                 continue
                             _src = _lesson.get("source", "")
                             _ncur = _lesson.get("notion_devise_client", "")
-                            
+
                             if _src == "notion_hors_tb" or _ncur:
                                 _cur = (_ncur or "EUR").upper()
                             else:
                                 _cur = "EUR" if _is_euro_family else "CHF"
-                            
-                            if _cur == "EUR":
-                                _eur_part += _amt
-                            elif _cur == "CHF":
-                                _chf_part += _amt
-                            elif _cur == "AED":
-                                _aed_part += _amt
-                        
-                        if _eur_part or _chf_part or _aed_part:
+
+                            _parts[_cur] = _parts.get(_cur, 0.0) + _amt
+
+                        if _parts:
                             _src_tag = ""
                             if _is_euro_family:
                                 _src_tag = "💶 marquée EUR (familles_euros.yaml)"
-                            
-                            _detail_rows.append({
-                                "Famille": _parent,
-                                "EUR": f"{_eur_part:,.2f}" if _eur_part else "—",
-                                "CHF": f"{_chf_part:,.2f}" if _chf_part else "—",
-                                "AED": f"{_aed_part:,.2f}" if _aed_part else "—",
-                                "Note": _src_tag,
-                            })
+
+                            _row = {"Famille": _parent}
+                            for _cur in _sort_devises(set(amounts_by_currency) | {"EUR", "CHF"}):
+                                _row[_cur] = f"{_parts[_cur]:,.2f}" if _parts.get(_cur) else "—"
+                            _row["Note"] = _src_tag
+                            _detail_rows.append(_row)
                     
                     if _detail_rows:
                         st.dataframe(_detail_rows, hide_index=True, use_container_width=True)
@@ -2670,12 +2667,12 @@ def page_reminders(ctx):
     if without_email:
         with st.expander(f"⚠️ {len(without_email)} famille(s) SANS email — ne recevront pas de rappel", expanded=True):
             for f in without_email:
-                st.write(f"• **{f['parent_name']}** — {f.get('amount', 0):.2f} CHF — ❌ Email manquant")
+                st.write(f"• **{f['parent_name']}** — {f.get('amount', 0):.2f} {f.get('currency', 'CHF')} — ❌ Email manquant")
     
     if with_email:
         with st.expander(f"✅ {len(with_email)} famille(s) avec email", expanded=False):
             for f in with_email:
-                st.write(f"• **{f['parent_name']}** — {f.get('amount', 0):.2f} CHF — 📧 {f['parent_email']}")
+                st.write(f"• **{f['parent_name']}** — {f.get('amount', 0):.2f} {f.get('currency', 'CHF')} — 📧 {f['parent_email']}")
     
     st.markdown("---")
     
@@ -5341,8 +5338,8 @@ def page_edit_invoice(ctx):
             key="edit_inv_num",
         )
     with col3:
-        # AED ajouté pour les familles Notion hors TutorBird en dirham émirati (Aseelah).
-        cur_options = ["EUR", "CHF", "AED"]
+        # AED / GBP ajoutés pour les familles Notion hors TutorBird (Aseelah, Paula).
+        cur_options = ["EUR", "CHF", "AED", "GBP"]
         cur_cur = (f.get("currency") or "EUR").upper()
         cur_idx = cur_options.index(cur_cur) if cur_cur in cur_options else 0
         f["currency"] = st.selectbox("Devise", cur_options, index=cur_idx, key="edit_inv_cur")

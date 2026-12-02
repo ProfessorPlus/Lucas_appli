@@ -274,6 +274,7 @@ def get_unpaid_families_from_notion(secrets, callback=None, data=None, invoice_f
                 'parent_name': family_name,
                 'parent_email': email,
                 'amount': 0.0,
+                'currency': (_get_text_property(props, 'Devise') or 'CHF').upper(),
                 'date': date_cours,
                 'page_ids': [],
                 'rows': 0,
