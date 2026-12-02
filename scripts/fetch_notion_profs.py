@@ -454,6 +454,9 @@ def convert_notion_profs_to_families(entries, selected_profs=None):
             # Famille déjà existante → ajouter la leçon
             families[safe_id]["lessons"].append(lesson)
             families[safe_id]["total_courses"] += montant_total
+            # Une seule ligne "Anglais" suffit : facture et mail en anglais
+            if entry.get("language") == "en":
+                families[safe_id]["language"] = "en"
         else:
             families[safe_id] = {
                 "family_id": safe_id,

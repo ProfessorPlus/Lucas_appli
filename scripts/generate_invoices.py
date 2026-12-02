@@ -39,14 +39,89 @@ FONT_SANS, FONT_BOLD = "Helvetica", "Helvetica-Bold"
 LEFT = RIGHT = 20 * mm
 TOP = 48 * mm
 BOTTOM = 24 * mm
-TAGLINE_LEFT = "Soutien scolaire\nsur-mesure"
 
 MONTHS_FR = [
     "Janvier", "Février", "Mars", "Avril", "Mai", "Juin",
     "Juillet", "Août", "Septembre", "Octobre", "Novembre", "Décembre",
 ]
+MONTHS_EN = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
 
 STATUTS_NON_FACTURES = ["AbsentNotice"]
+
+# Textes de la facture PDF. Colonne Notion "Langue" = Anglais -> facture (et
+# mail) en anglais ; tout le reste en français.
+INVOICE_TEXTS = {
+    "fr": {
+        "title": "FACTURE",
+        "footer": "Facture",
+        "file": "Facture",
+        "tagline": "Soutien scolaire sur-mesure",
+        "tagline_left": "Soutien scolaire\nsur-mesure",
+        "bill_to": "Facturer à :",
+        "date": "Date :",
+        "number": "Facture n°:",
+        "col_date": "Date",
+        "col_desc": "Description",
+        "col_amount": "Frais",
+        "lesson": "Cours avec {teacher} pour {student}",
+        "credit": "Crédit utilisé (solde initial : {amount})",
+        # Pas de "⚠" : Helvetica n'a pas ce glyphe, il sortait en carré noir
+        "unpaid": "Rappel — Cours non encore réglés — {label}",
+        "unpaid_default": "mois précédent(s)",
+        "combined": "Cette facture combine les cours du mois en cours et les cours des mois précédents non encore réglés.",
+        "total": "Total dû : {total}",
+        "pay": ("Cliquez ", "ici", " pour payer en ligne"),
+    },
+    "en": {
+        "title": "INVOICE",
+        "footer": "Invoice",
+        "file": "Invoice",
+        "tagline": "Tailor-made tutoring",
+        "tagline_left": "Tailor-made\ntutoring",
+        "bill_to": "Bill to:",
+        "date": "Date:",
+        "number": "Invoice no.:",
+        "col_date": "Date",
+        "col_desc": "Description",
+        "col_amount": "Amount",
+        "lesson": "Lesson with {teacher} for {student}",
+        "credit": "Credit used (initial balance: {amount})",
+        "unpaid": "Reminder — Lessons not yet paid — {label}",
+        "unpaid_default": "previous month(s)",
+        "combined": "This invoice combines this month's lessons with unpaid lessons from previous months.",
+        "total": "Total due: {total}",
+        "pay": ("Click ", "here", " to pay online"),
+    },
+}
+
+
+def invoice_language(value):
+    """'en' si la langue de la famille est l'anglais (Notion "Anglais"), sinon 'fr'."""
+    return "en" if str(value or "").strip().lower() in {"en", "anglais", "english"} else "fr"
+
+
+def _sans_accents(s):
+    return "".join(c for c in unicodedata.normalize("NFD", (s or "").lower())
+                   if unicodedata.category(c) != "Mn")
+
+
+_MONTHS_FR_TO_EN = {_sans_accents(fr): en for fr, en in zip(MONTHS_FR, MONTHS_EN)}
+
+
+def label_mois(text, language="fr"):
+    """'Novembre 2026' -> 'November 2026' sur une facture anglaise, inchangé sinon."""
+    if language != "en":
+        return text
+    return " ".join(_MONTHS_FR_TO_EN.get(_sans_accents(w), w) for w in (text or "").split(" "))
+
+
+def format_montant(amount, language="fr"):
+    """'2 321,28' en français, '2,321.28' en anglais."""
+    txt = f"{amount:,.2f}"
+    return txt if language == "en" else txt.replace(",", " ").replace(".", ",")
 
 
 # ---------- NORMALISATION ----------
@@ -93,10 +168,11 @@ def format_duree(minutes):
     return f"{h}h{m:02d}" if m else f"{h}h"
 
 
-def lesson_description(teacher, student, duration_min):
+def lesson_description(teacher, student, duration_min, language="fr"):
     """Libellé d'une ligne de facture client, durée en heures."""
     duree = format_duree(duration_min)
-    return f"Cours avec {teacher} pour {student}" + (f" ({duree})" if duree else "")
+    texte = INVOICE_TEXTS[language]["lesson"].format(teacher=teacher, student=student)
+    return texte + (f" ({duree})" if duree else "")
 
 
 # ---------- TOTAL COMPACT (comme l'original) ----------
@@ -128,10 +204,14 @@ class TotalTight(Flowable):
 
 # ---------- BOUTON (comme l'original) ----------
 class PayButton(Flowable):
-    def __init__(self, label="Cliquez ici pour payer en ligne", url="https://example.com"):
+    def __init__(self, label="Cliquez ici pour payer en ligne", url="https://example.com",
+                 before="Cliquez ", word="ici"):
         Flowable.__init__(self)
         self.label = label
         self.url = url
+        # Texte avant le mot souligné, et le mot souligné lui-même
+        self.before = before
+        self.word = word
         self.w = 55 * mm
         self.h = 11 * mm
 
@@ -146,8 +226,8 @@ class PayButton(Flowable):
         c.roundRect(0, 0, self.w, self.h, 5 * mm, fill=1, stroke=0)
 
         full = self.label
-        before = "Cliquez "
-        word = "ici"
+        before = self.before
+        word = self.word
 
         c.setFillColor(colors.white)
         c.setFont(FONT_SANS, 8.7)
@@ -161,7 +241,7 @@ class PayButton(Flowable):
 
         c.drawString(x, y, full)
 
-        # Souligner "ici"
+        # Souligner "ici" / "here"
         underline_y = y - 1.2
         c.saveState()
         c.setStrokeColor(colors.white)
@@ -200,7 +280,7 @@ def _build_invoice_pdf(output_path, items, total_due_display, pay_link_url,
                        parent_name, logo_path, counter_root, today, is_notion_custom=False,
                        previous_items=None, previous_month_label=None,
                        custom_billing_address=None, invoice_number_override=None,
-                       custom_package_label=None, credit_info=None):
+                       custom_package_label=None, credit_info=None, language="fr"):
     """
     Génère un PDF de facture.
 
@@ -220,9 +300,12 @@ def _build_invoice_pdf(output_path, items, total_due_display, pay_link_url,
         logo_path: chemin du logo
         counter_root: dossier des compteurs de factures
         today: datetime du jour
+        language: "fr" ou "en" (textes fixes de la facture, cf INVOICE_TEXTS ;
+            les descriptions des lignes arrivent déjà dans la bonne langue)
     """
     currency = total_due_display.split()[-1] if " " in total_due_display else "CHF"
-    
+    T = INVOICE_TEXTS.get(language, INVOICE_TEXTS["fr"])
+
     def draw_header(canvas, doc_inner):
         w, h = A4
         x_left = LEFT
@@ -235,7 +318,7 @@ def _build_invoice_pdf(output_path, items, total_due_display, pay_link_url,
 
         canvas.setFillColor(BRAND_BLUE)
         canvas.setFont(FONT_BOLD, 27)
-        title = "FACTURE"
+        title = T["title"]
         tw = canvas.stringWidth(title, FONT_BOLD, 27)
         canvas.drawString(x_right - tw, y_top - 6 * mm, title)
 
@@ -249,12 +332,12 @@ def _build_invoice_pdf(output_path, items, total_due_display, pay_link_url,
 
         canvas.setFillColor(colors.white)
         canvas.setFont(FONT_BOLD, 11)
-        tagline = "" if is_notion_custom else "Soutien scolaire sur-mesure"
+        tagline = "" if is_notion_custom else T["tagline"]
         if tagline:
             canvas.drawString(LEFT + 5 * mm, y + bar_h/2 - 4, tagline)
 
         canvas.setFont(FONT_SANS, 10)
-        txt = "Facture"
+        txt = T["footer"]
         tw = canvas.stringWidth(txt, FONT_SANS, 10)
         canvas.drawString(w - RIGHT - tw - 5*mm, y + bar_h/2 - 4, txt)
 
@@ -293,7 +376,7 @@ def _build_invoice_pdf(output_path, items, total_due_display, pay_link_url,
     if custom_billing_address:
         # Éditeur : adresse "Facturer à" personnalisée multi-ligne, alignée gauche.
         st_addr_left = ParagraphStyle(name="addr_left", fontName=FONT_SANS, fontSize=9, leading=12)
-        addr_html = "<b>Facturer à :</b><br/>" + custom_billing_address.replace("\n", "<br/>")
+        addr_html = f"<b>{T['bill_to']}</b><br/>" + custom_billing_address.replace("\n", "<br/>")
         left_band = Paragraph(addr_html, st_addr_left)
         middle_band = Paragraph("", st_sub)
     elif is_notion_custom:
@@ -309,9 +392,9 @@ def _build_invoice_pdf(output_path, items, total_due_display, pay_link_url,
         )
         middle_band = Paragraph("", st_sub)
     else:
-        tagline_text = TAGLINE_LEFT
+        tagline_text = T["tagline_left"]
         left_band = Paragraph(tagline_text.replace("\n", "<br/>"), st_sub)
-        middle_band = Paragraph(f"<b>Facturer à :</b><br/>{parent_name}", st_facturer)
+        middle_band = Paragraph(f"<b>{T['bill_to']}</b><br/>{parent_name}", st_facturer)
 
     avail = A4[0] - LEFT - RIGHT
     left_w = 58 * mm
@@ -320,8 +403,8 @@ def _build_invoice_pdf(output_path, items, total_due_display, pay_link_url,
 
     right_band = Table(
         [
-            [Paragraph("Date :", st_label), "", Paragraph(date_str, st_value)],
-            [Paragraph("Facture n°:", st_label), "", Paragraph(inv_number, st_value)],
+            [Paragraph(T["date"], st_label), "", Paragraph(date_str, st_value)],
+            [Paragraph(T["number"], st_label), "", Paragraph(inv_number, st_value)],
         ],
         colWidths=[26*mm, 4*mm, right_w - 30*mm],
     )
@@ -336,8 +419,8 @@ def _build_invoice_pdf(output_path, items, total_due_display, pay_link_url,
         # Custom Carole : pas de colonne Date, pas de détail cours, juste Package
         data_tbl = [
             [
-                Paragraph("Description", st_header),
-                Paragraph("Frais", st_header),
+                Paragraph(T["col_desc"], st_header),
+                Paragraph(T["col_amount"], st_header),
             ]
         ]
 
@@ -356,23 +439,23 @@ def _build_invoice_pdf(output_path, items, total_due_display, pay_link_url,
             _cred_used = float(credit_info["used"])
             _cred_initial = float(credit_info.get("initial") or _cred_used)
             _cred_currency = credit_info.get("currency") or "EUR"
-            _fr_initial = f"{_cred_initial:,.2f}".replace(",", " ").replace(".", ",")
-            _fr_used = f"-{_cred_used:,.2f}".replace(",", " ").replace(".", ",")
+            _fr_initial = format_montant(_cred_initial, language)
+            _fr_used = "-" + format_montant(_cred_used, language)
             st_credit_desc = ParagraphStyle(name="cred_d", fontName=FONT_SANS, fontSize=10, textColor=colors.Color(0.4, 0.4, 0.4))
             st_credit_val = ParagraphStyle(name="cred_v", fontName=FONT_BOLD, fontSize=10, alignment=TA_CENTER, textColor=colors.Color(0.6, 0.2, 0.2))
             data_tbl.append([
-                Paragraph(f"Crédit utilisé (solde initial : {_fr_initial} {_cred_currency})", st_credit_desc),
+                Paragraph(T["credit"].format(amount=f"{_fr_initial} {_cred_currency}"), st_credit_desc),
                 Paragraph(f"{_fr_used} {_cred_currency}", st_credit_val),
             ])
 
         # Ajouter les cours impayés des mois précédents (notion custom)
         if previous_items:
-            separator_label = previous_month_label or "mois précédent(s)"
+            separator_label = label_mois(previous_month_label, language) or T["unpaid_default"]
             st_separator_nc = ParagraphStyle(
                 name="sep_nc", fontName=FONT_BOLD, fontSize=9,
                 textColor=colors.Color(0.8, 0.2, 0.1), alignment=TA_CENTER,
             )
-            sep_text = f"⚠ Rappel — Cours non encore réglés — {separator_label}"
+            sep_text = T["unpaid"].format(label=separator_label)
             data_tbl.append([
                 Paragraph(sep_text, st_separator_nc),
                 Paragraph("", st_separator_nc),
@@ -389,9 +472,9 @@ def _build_invoice_pdf(output_path, items, total_due_display, pay_link_url,
     else:
         data_tbl = [
             [
-                Paragraph("Date", st_header),
-                Paragraph("Description", st_header),
-                Paragraph("Frais", st_header),
+                Paragraph(T["col_date"], st_header),
+                Paragraph(T["col_desc"], st_header),
+                Paragraph(T["col_amount"], st_header),
             ]
         ]
 
@@ -409,12 +492,12 @@ def _build_invoice_pdf(output_path, items, total_due_display, pay_link_url,
 
         # Ajouter les cours impayés des mois précédents
         if previous_items:
-            separator_label = previous_month_label or "mois précédent(s)"
+            separator_label = label_mois(previous_month_label, language) or T["unpaid_default"]
             st_separator = ParagraphStyle(
                 name="sep", fontName=FONT_BOLD, fontSize=9,
                 textColor=colors.Color(0.8, 0.2, 0.1), alignment=TA_CENTER,
             )
-            sep_text = f"⚠ Rappel — Cours non encore réglés — {separator_label}"
+            sep_text = T["unpaid"].format(label=separator_label)
             prev_separator_row_idx = len(data_tbl)
             data_tbl.append([
                 "",
@@ -483,21 +566,20 @@ def _build_invoice_pdf(output_path, items, total_due_display, pay_link_url,
     if previous_items:
         st_note = ParagraphStyle(name="note", fontName=FONT_SANS, fontSize=8, textColor=colors.grey, alignment=TA_CENTER)
         flow.append(Spacer(1, 3 * mm))
-        flow.append(Paragraph(
-            "Cette facture combine les cours du mois en cours et les cours des mois précédents non encore réglés.",
-            st_note
-        ))
+        flow.append(Paragraph(T["combined"], st_note))
         flow.append(Spacer(1, 12 * mm))
     else:
         flow.append(Spacer(1, 18 * mm))
 
     # TOTAL + BOUTON
-    total_para = TotalTight(f"Total dû : {total_due_display}", spacing=-1.0)
+    total_para = TotalTight(T["total"].format(total=total_due_display), spacing=-1.0)
+    pay_before, pay_word, pay_after = T["pay"]
 
     stack = Table(
         [
             [total_para],
-            [PayButton(label="Cliquez ici pour payer en ligne", url=pay_link_url)],
+            [PayButton(label=pay_before + pay_word + pay_after, url=pay_link_url,
+                       before=pay_before, word=pay_word)],
         ],
         colWidths=[55 * mm],
         hAlign="RIGHT",
@@ -676,6 +758,8 @@ def run_generate_invoices(data, secrets, familles_euros, data_dir, base_dir, log
             # robuste à la fusion Notion↔TutorBird (qui inverse prénom/nom et écrase source).
             _pname_lower = (parent_name or "").lower()
             is_notion_custom = ("carole" in _pname_lower and "tessier" in _pname_lower)
+            # Langue de la famille (colonne Notion "Langue") : facture en anglais si "Anglais"
+            language = invoice_language(fam.get("language"))
 
             currency = "EUR" if fam_id in families_in_euros else "CHF"
             # Prioriser la devise définie dans les données (ex: profs hors TutorBird via Notion).
@@ -736,14 +820,14 @@ def run_generate_invoices(data, secrets, familles_euros, data_dir, base_dir, log
                     duration = L.get("duration_min", "")
                     # Si la leçon porte une description override, on l'utilise
                     # telle quelle au lieu du format "Cours avec ... pour ...".
-                    desc = L.get("description_override") or lesson_description(teacher, student, duration)
+                    desc = L.get("description_override") or lesson_description(teacher, student, duration, language)
                     amt = float(L.get("amount", 0) or 0)
                     total_due += amt
                     # Pour Notion hors TB : afficher "Mai 2026" au lieu de la
                     # date de fetch (qui n'a aucun sens — c'est juste today()).
                     # Année prise sur today (invoice date).
                     _mois_lbl = (L.get("notion_mois_label") or "").strip()
-                    date_display = f"{_mois_lbl} {today.year}" if _mois_lbl else None
+                    date_display = label_mois(f"{_mois_lbl} {today.year}", language) if _mois_lbl else None
                     item = {"date": d, "description": desc, "amount": amt}
                     if date_display:
                         item["date_display"] = date_display
@@ -769,14 +853,14 @@ def run_generate_invoices(data, secrets, familles_euros, data_dir, base_dir, log
                             student = L.get("student", "")
                             teacher = L.get("teacher", "Professeur")
                             duration = L.get("duration_min", "")
-                            desc = L.get("description_override") or lesson_description(teacher, student, duration)
+                            desc = L.get("description_override") or lesson_description(teacher, student, duration, language)
                             amt = float(L.get("amount", 0) or 0)
                             total_due += amt
                             # Idem main loop : date affichée 'Mai 2026' si Notion hors TB.
                             _mois_lbl = (L.get("notion_mois_label") or "").strip()
                             prev_item = {"date": d, "description": desc, "amount": amt}
                             if _mois_lbl:
-                                prev_item["date_display"] = f"{_mois_lbl} {today.year}"
+                                prev_item["date_display"] = label_mois(f"{_mois_lbl} {today.year}", language)
                             prev_items_for_fam.append(prev_item)
 
                 # ===========================
@@ -792,15 +876,15 @@ def run_generate_invoices(data, secrets, familles_euros, data_dir, base_dir, log
                 if credit_avail > 0 and total_due > 0:
                     credit_used = min(credit_avail, total_due)
                     total_due -= credit_used
-                    # Format français du montant : '2 321,28' au lieu de '2,321.28'
-                    _fr_initial = f"{credit_avail:,.2f}".replace(",", " ").replace(".", ",")
+                    # '2 321,28' sur une facture française, '2,321.28' en anglais
+                    _fr_initial = format_montant(credit_avail, language)
                     # Ligne de transparence dans le tableau (sauf si OCTOPUS : la
                     # ligne crédit est ajoutée à part dans le path is_notion_custom
                     # car les items ne sont pas rendus dans ce mode).
                     if not is_notion_custom:
                         items.append({
                             "date": datetime.min,
-                            "description": f"Crédit utilisé (solde initial : {_fr_initial} {currency})",
+                            "description": INVOICE_TEXTS[language]["credit"].format(amount=f"{_fr_initial} {currency}"),
                             "amount": -credit_used,
                         })
 
@@ -816,7 +900,7 @@ def run_generate_invoices(data, secrets, familles_euros, data_dir, base_dir, log
                     pay_link_url = "https://example.com"
                     liens_manquants.append(f"{parent_name} (no-split)")
                 
-                filename = f"Facture_{year_str}-{today.strftime('%m-%d')}_{clean_str(parent_name.replace(' ', '_'))}.pdf"
+                filename = f"{INVOICE_TEXTS[language]['file']}_{year_str}-{today.strftime('%m-%d')}_{clean_str(parent_name.replace(' ', '_'))}.pdf"
                 output_path = os.path.join(fam_base_dir, filename)
                 
                 # Générer le PDF (is_notion_custom calculé en amont)
@@ -834,6 +918,7 @@ def run_generate_invoices(data, secrets, familles_euros, data_dir, base_dir, log
                     previous_items=prev_items_for_fam if prev_items_for_fam else None,
                     previous_month_label=previous_month_label,
                     credit_info=_credit_info,
+                    language=language,
                 )
                 if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
                     factures_generees += 1
@@ -865,7 +950,7 @@ def run_generate_invoices(data, secrets, familles_euros, data_dir, base_dir, log
                         d = parse_dt(L.get("date", ""))
                         student = L.get("student", "")
                         duration = L.get("duration_min", "")
-                        desc = lesson_description(teacher_display, student, duration)
+                        desc = lesson_description(teacher_display, student, duration, language)
                         amt = float(L.get("amount", 0) or 0)
                         total_due += amt
                         items.append({"date": d, "description": desc, "amount": amt})
@@ -931,7 +1016,7 @@ def run_generate_invoices(data, secrets, familles_euros, data_dir, base_dir, log
                                     d = parse_dt(pL.get("date", ""))
                                     student = pL.get("student", "")
                                     duration = pL.get("duration_min", "")
-                                    desc = lesson_description(prev_teacher, student, duration)
+                                    desc = lesson_description(prev_teacher, student, duration, language)
                                     amt = float(pL.get("amount", 0) or 0)
                                     total_due += amt
                                     prev_items_for_teacher.append({"date": d, "description": desc, "amount": amt})
@@ -940,7 +1025,7 @@ def run_generate_invoices(data, secrets, familles_euros, data_dir, base_dir, log
                     total_due_display = f"{total_due:.2f} {currency}"
                     
                     teacher_clean = clean_str(teacher_display.replace(" ", "_"))
-                    filename = f"Facture_{year_str}-{today.strftime('%m-%d')}_{teacher_clean}.pdf"
+                    filename = f"{INVOICE_TEXTS[language]['file']}_{year_str}-{today.strftime('%m-%d')}_{teacher_clean}.pdf"
                     output_path = os.path.join(fam_base_dir, filename)
                     
                     # Générer le PDF
@@ -949,6 +1034,7 @@ def run_generate_invoices(data, secrets, familles_euros, data_dir, base_dir, log
                         parent_name, logo_path, counter_root, today,
                         previous_items=prev_items_for_teacher if prev_items_for_teacher else None,
                         previous_month_label=previous_month_label,
+                        language=language,
                     )
                     if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
                         factures_generees += 1

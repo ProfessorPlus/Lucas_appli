@@ -15,7 +15,7 @@ import calendar
 from scripts.extract_tutorbird import run_extraction
 from scripts.update_notion import run_update_notion, run_update_notion_selective, run_scan_and_compare, run_add_missing_rows
 from scripts.create_payment_links import run_create_payment_links
-from scripts.generate_invoices import run_generate_invoices, lesson_description, format_duree
+from scripts.generate_invoices import run_generate_invoices, lesson_description, format_duree, invoice_language
 from scripts.send_invoices_email import run_send_invoices, get_default_email_template, get_families_from_folder, collect_invoice_diagnostics, get_default_multimonth_template, mois_precedent, de_mois
 from scripts.sync_stripe_notion import run_sync_stripe_notion
 from scripts.activate_twint import get_twint_status, activate_twint_for_accounts
@@ -2416,6 +2416,10 @@ Professor+
         st.caption(f"📌 Ce template est utilisé automatiquement pour les familles ayant des impayés de mois précédents inclus dans leur facture.")
         subject_multi = st.text_input("📝 Sujet", value=multimonth_template["subject"], key="invoice_mail_subject_multi")
         body_multi = st.text_area("✉️ Message", value=multimonth_template["body"], height=250, key="invoice_mail_body_multi")
+        st.markdown("**🇬🇧 Version anglaise** — pour les familles dont la langue est « Anglais » dans Notion")
+        multimonth_template_en = get_default_multimonth_template(month_name, year, unpaid_month_label, language="en")
+        subject_multi_en = st.text_input("📝 Subject", value=multimonth_template_en["subject"], key="invoice_mail_subject_multi_en")
+        body_multi_en = st.text_area("✉️ Message", value=multimonth_template_en["body"], height=250, key="invoice_mail_body_multi_en")
 
     st.markdown("---")
     st.markdown("### 📬 Options d'envoi")
@@ -2462,6 +2466,7 @@ Professor+
                     custom_subject_en=subject_en, custom_body_en=body_en,
                     custom_subject_carole=subject_carole, custom_body_carole=body_carole,
                     custom_subject_multi=subject_multi, custom_body_multi=body_multi,
+                    custom_subject_multi_en=subject_multi_en, custom_body_multi_en=body_multi_en,
                     multimonth_family_ids=_multimonth_ids if _multimonth_ids else None,
                     selected_families=selected_families,
                     send_to_test=True, callback=callback
@@ -2505,6 +2510,7 @@ Professor+
                 custom_subject_en=subject_en, custom_body_en=body_en,
                 custom_subject_carole=subject_carole, custom_body_carole=body_carole,
                 custom_subject_multi=subject_multi, custom_body_multi=body_multi,
+                custom_subject_multi_en=subject_multi_en, custom_body_multi_en=body_multi_en,
                 multimonth_family_ids=_multimonth_ids if _multimonth_ids else None,
                 selected_families=selected_families,
                 send_to_test=False, callback=callback
@@ -5044,6 +5050,7 @@ def _empty_edit_fields():
         "invoice_date": datetime.today().date(),
         "invoice_number": "",
         "currency": "EUR",
+        "language": "fr",
         "items": [{"date": "", "description": "", "amount": 0.0}],
         "package_mode": False,
         "package_label": "1 Package FORMATION Anglais",
@@ -5183,6 +5190,7 @@ def page_edit_invoice(ctx):
                             fam_id = _find_fam_id_for_folder(data_local, sel_fam)
                             fam = data_local.get(fam_id, {}) if fam_id else {}
 
+                            fam_language = invoice_language(fam.get("language"))
                             items_pf = []
                             for L in fam.get("lessons", []):
                                 if L.get("attendance_status") == "AbsentNotice" or L.get("is_fee"):
@@ -5191,7 +5199,7 @@ def page_edit_invoice(ctx):
                                     "date": L.get("date", ""),
                                     "description": lesson_description(
                                         L.get("teacher", "?"), L.get("student", "?"),
-                                        L.get("duration_min"),
+                                        L.get("duration_min"), fam_language,
                                     ),
                                     "amount": float(L.get("amount", 0) or 0),
                                 })
@@ -5222,6 +5230,7 @@ def page_edit_invoice(ctx):
                                 "invoice_date": datetime.today().date(),
                                 "invoice_number": "",
                                 "currency": (fam.get("currency") or "EUR").upper(),
+                                "language": fam_language,
                                 "items": items_pf or [{"date": "", "description": "", "amount": 0.0}],
                                 "package_mode": is_carole,
                                 "package_label": "1 Package FORMATION Anglais",
@@ -5343,6 +5352,15 @@ def page_edit_invoice(ctx):
         cur_cur = (f.get("currency") or "EUR").upper()
         cur_idx = cur_options.index(cur_cur) if cur_cur in cur_options else 0
         f["currency"] = st.selectbox("Devise", cur_options, index=cur_idx, key="edit_inv_cur")
+
+    # Textes fixes du PDF (titre, en-têtes, total, bouton). Les descriptions
+    # des lignes restent celles saisies ci-dessous.
+    f["language"] = st.selectbox(
+        "Langue de la facture", ["fr", "en"],
+        index=1 if f.get("language") == "en" else 0,
+        format_func=lambda code: "🇫🇷 Français" if code == "fr" else "🇬🇧 Anglais",
+        key="edit_inv_lang",
+    )
 
     f["package_mode"] = st.checkbox(
         "📦 Format Package (1 ligne, style OCTOPUS Carole — pas de tableau de leçons)",
@@ -5554,6 +5572,7 @@ def page_edit_invoice(ctx):
                     counter_root=ctr,
                     today=datetime.combine(f["invoice_date"], datetime.min.time()),
                     is_notion_custom=bool(f.get("package_mode", False)),
+                    language=f.get("language", "fr"),
                     custom_billing_address=(f.get("billing_address") or None),
                     invoice_number_override=(f.get("invoice_number") or None),
                     custom_package_label=(
@@ -5582,7 +5601,7 @@ def page_edit_invoice(ctx):
 
         safe_name = (f.get("parent_name") or "facture").replace(" ", "_")
         date_str = f["invoice_date"].strftime("%Y-%m-%d")
-        default_filename = f"Facture_{date_str}_{safe_name}.pdf"
+        default_filename = f"{'Invoice' if f.get('language') == 'en' else 'Facture'}_{date_str}_{safe_name}.pdf"
 
         col1, col2, col3 = st.columns(3)
 
@@ -5618,11 +5637,13 @@ def page_edit_invoice(ctx):
                         msg = MIMEMultipart()
                         msg["From"] = sender
                         msg["To"] = recipient
-                        msg["Subject"] = f"Facture - {f.get('parent_name', '')}".strip(" -")
-                        msg.attach(MIMEText(
-                            "Bonjour,\n\nVeuillez trouver ci-joint la facture éditée.\n\nCordialement.",
-                            "plain", "utf-8",
-                        ))
+                        if f.get("language") == "en":
+                            msg["Subject"] = f"Invoice - {f.get('parent_name', '')}".strip(" -")
+                            _edit_body = "Hello,\n\nPlease find attached the updated invoice.\n\nBest regards."
+                        else:
+                            msg["Subject"] = f"Facture - {f.get('parent_name', '')}".strip(" -")
+                            _edit_body = "Bonjour,\n\nVeuillez trouver ci-joint la facture éditée.\n\nCordialement."
+                        msg.attach(MIMEText(_edit_body, "plain", "utf-8"))
                         part = MIMEBase("application", "pdf")
                         part.set_payload(state["edited_pdf_bytes"])
                         encoders.encode_base64(part)

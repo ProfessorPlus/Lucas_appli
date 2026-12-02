@@ -113,7 +113,7 @@ Professor+
     }
 
 
-def get_default_multimonth_template(month_name=None, year=None, unpaid_month_label=None):
+def get_default_multimonth_template(month_name=None, year=None, unpaid_month_label=None, language="fr"):
     """Retourne le template d'email pour les familles avec impayés de mois précédents."""
     if not month_name:
         now = datetime.now()
@@ -124,6 +124,27 @@ def get_default_multimonth_template(month_name=None, year=None, unpaid_month_lab
     cours_month, cours_year = mois_precedent(month_name, year)
 
     unpaid_label = unpaid_month_label or "mois précédent"
+
+    if language == "en":
+        cours_en, _ = english_month(cours_month, cours_year)
+        return {
+            "subject": f"Invoice(s) - Tutoring - {cours_en} {cours_year} (including unpaid lessons)",
+            "body": f"""Hello,
+
+I hope you are well.
+
+Please find attached your invoice(s) for the tutoring lessons for {cours_en} {cours_year}.
+
+This invoice also includes lessons from previous months that have not been paid yet.
+
+You can pay the full amount directly via the "Pay online" button in the PDF. A single payment covers all the lessons.
+
+Please proceed with payment as soon as possible.
+
+Best regards,
+Professor+
+"""
+        }
 
     return {
         "subject": f"Facture(s) - Soutien scolaire - {cours_month} {cours_year} (incluant cours non réglés)",
@@ -260,7 +281,8 @@ def run_send_invoices(secrets, data, invoice_folder,
                       custom_subject_en=None, custom_body_en=None,
                       custom_subject_carole=None, custom_body_carole=None,
                       custom_subject_multi=None, custom_body_multi=None,
-                      multimonth_family_ids=None):
+                      multimonth_family_ids=None,
+                      custom_subject_multi_en=None, custom_body_multi_en=None):
     """Envoie les factures par email."""
 
     def update(progress, message):
@@ -337,9 +359,15 @@ def run_send_invoices(secrets, data, invoice_folder,
                 )
                 
                 if is_multimonth and custom_subject_multi:
-                    raw_subject = custom_subject_multi
-                    raw_body = custom_body_multi or body_fr
-                    lang = "fr"
+                    # Famille en anglais (colonne Notion "Langue") -> version anglaise
+                    if is_english(family.get("language")) and custom_subject_multi_en:
+                        raw_subject = custom_subject_multi_en
+                        raw_body = custom_body_multi_en or body_en
+                        lang = "en"
+                    else:
+                        raw_subject = custom_subject_multi
+                        raw_body = custom_body_multi or body_fr
+                        lang = "fr"
                 elif is_carole and custom_subject_carole:
                     raw_subject = custom_subject_carole
                     raw_body = custom_body_carole or body_en

@@ -258,6 +258,10 @@ def run_extraction(secrets, start_date, end_date, start_time, end_time, data_dir
                     notion_currency = fam_data.get("currency", "")
                     if notion_currency:
                         families[fam_id]["currency"] = notion_currency
+                    # Langue Notion (Anglais -> facture et mail en anglais)
+                    notion_lang = fam_data.get("language")
+                    if notion_lang:
+                        families[fam_id]["language"] = notion_lang
                     notion_count += 1
                     notion_merged_into_tb += 1
                     print(f"  🔗 Notion fusionné (id exact) : {notion_parent} → {fam_id}")
