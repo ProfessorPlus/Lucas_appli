@@ -17,6 +17,7 @@ Colonnes Notion attendues :
 
 import re
 import time as _time
+import unicodedata
 import requests
 from datetime import datetime
 
@@ -57,9 +58,18 @@ _TOTAL_PROF_PATTERNS = (
     ),
 )
 
-# Détail des cours, ex "06/11 (2h), 18/11 (1h30)" : sert uniquement à vérifier
-# que la somme correspond à "Heures faites". Groupe 1 = heures, 2 = minutes.
-_HEURES_DETAIL_PATTERN = re.compile(r"\(\s*(\d+)\s*h\s*(\d{1,2})?", re.IGNORECASE)
+# Détail des séances, une par ligne ou séparées par des virgules, date et durée
+# dans n'importe quel ordre : "06/11 (2h), 18/11 (1h30)" ou "* 21 nov - 1h30".
+# Si la somme correspond à "Heures faites", la facture montre une ligne par date.
+_SEANCE_SEPARATEURS = re.compile(r"[\n,;]+")
+_DATE_CHIFFRES = re.compile(r"\b(\d{1,2})\s*/\s*(\d{1,2})(?:\s*/\s*(\d{2,4}))?\b")
+_DATE_LETTRES = re.compile(r"\b(\d{1,2})\s*([A-Za-zÀ-ÿ]{3,})\.?")
+_DUREE = re.compile(r"(\d+(?:[.,]\d+)?)\s*h(?:eures?)?\s*(\d{1,2})?|(\d+)\s*min", re.IGNORECASE)
+# 3 premières lettres sans accent -> mois ("jui" est tranché à part : juin / juillet)
+_MOIS_ABR = {"jan": 1, "fev": 2, "feb": 2, "mar": 3, "avr": 4, "apr": 4, "mai": 5,
+             "may": 5, "aou": 8, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+# Montant écrit ("7.5 euros", "20 CHF") : sert à signaler un montant non compris
+_MONTANT_ECRIT = re.compile(r"\d+(?:[.,]\d+)?\s*(?:eur(?:os?)?\b|€|chf\b|francs?\b)", re.IGNORECASE)
 
 # Devises gérées de bout en bout (facture, lien Stripe, totaux de l'accueil).
 DEVISES_CLIENT = ("EUR", "CHF", "AED", "GBP")
@@ -113,10 +123,74 @@ def parse_total_prof(text, fallback_devise="EUR"):
     return 0.0, None
 
 
-def parse_detail_heures(text):
-    """Durées "(2h)", "(1h30)" d'un détail de cours -> (nb_cours, total_heures)."""
-    found = _HEURES_DETAIL_PATTERN.findall(text or "")
-    return len(found), round(sum(int(h) + int(m or 0) / 60 for h, m in found), 4)
+def _mois_depuis_mot(mot):
+    """'nov', 'Novembre', 'déc.' -> 11, 12 ; None si ce n'est pas un mois."""
+    m = "".join(c for c in unicodedata.normalize("NFD", mot.lower())
+                if unicodedata.category(c) != "Mn")
+    if m.startswith(("juin", "jun")):
+        return 6
+    if m.startswith(("juil", "jul")):
+        return 7
+    return _MOIS_ABR.get(m[:3])
+
+
+def _lire_date(morceau, ref):
+    """(date, reste du texte sans la date) ; (None, morceau) si aucune date."""
+    m = _DATE_CHIFFRES.search(morceau)
+    if m:
+        jour, mois, annee = int(m.group(1)), int(m.group(2)), m.group(3)
+    else:
+        m = next((x for x in _DATE_LETTRES.finditer(morceau) if _mois_depuis_mot(x.group(2))), None)
+        if not m:
+            return None, morceau
+        jour, mois, annee = int(m.group(1)), _mois_depuis_mot(m.group(2)), None
+    if annee:
+        annee = int(annee) + (2000 if len(annee) == 2 else 0)
+    else:
+        # Cours passés : décembre facturé en janvier = année précédente
+        annee = ref.year if mois <= ref.month else ref.year - 1
+    try:
+        date = datetime(annee, mois, jour)
+    except ValueError:
+        return None, morceau
+    return date, morceau[:m.start()] + " " + morceau[m.end():]
+
+
+def _lire_duree(texte):
+    """'2h' -> 120, '1h30' -> 90, '1.5h' -> 90, '45 min' -> 45 ; 0 si aucune durée."""
+    m = _DUREE.search(texte)
+    if not m:
+        return 0
+    if m.group(3):
+        return int(m.group(3))
+    return int(round(float(m.group(1).replace(",", ".")) * 60)) + int(m.group(2) or 0)
+
+
+def parse_seances(text, ref=None):
+    """Séances datées d'un détail de cours -> [(date, minutes), ...].
+
+    Une séance = une date ("06/11", "21 nov") et une durée ("2h", "1h30") dans
+    le même morceau (ligne ou entre virgules). Sans année écrite : année de la
+    date de référence (aujourd'hui), ou la précédente si le mois est plus tard.
+    """
+    ref = ref or datetime.today()
+    seances = []
+    for morceau in _SEANCE_SEPARATEURS.split(text or ""):
+        date, reste = _lire_date(morceau, ref)
+        minutes = _lire_duree(reste) if date else 0
+        if minutes:
+            seances.append((date, minutes))
+    return seances
+
+
+def seances_facturables(entry, ref=None):
+    """Séances à facturer une par une : seulement si leur somme = "Heures faites"
+    (sinon [] et la ligne reste facturée en un seul bloc)."""
+    seances = parse_seances(entry.get("details_heures", ""), ref)
+    heures = float(entry.get("heures_faites") or 0)
+    if seances and abs(sum(m for _, m in seances) / 60 - heures) < 0.01:
+        return seances
+    return []
 
 
 def lire_details_heures(entry):
@@ -169,15 +243,21 @@ def lire_details_heures(entry):
     elif frais > 0:
         lecture["supplement"], lecture["devise"] = frais, devise_frais
         notes.append(f"+ {frais:.2f} {devise_frais} de déplacement pour le prof")
+    elif _MONTANT_ECRIT.search(texte):
+        lecture["alerte"] = True
+        notes.append("⚠️ Montant non compris : pour le verser au prof, écris « Ajouter X euros "
+                     "de frais de déplacement » ou « Doit payer le prof X euros »")
 
-    nb_cours, heures_detail = parse_detail_heures(texte)
-    if nb_cours:
+    seances = parse_seances(texte)
+    if seances:
+        heures_detail = round(sum(m for _, m in seances) / 60, 4)
         if abs(heures_detail - heures) < 0.01:
-            notes.append(f"Détail : {nb_cours} cours = {heures_detail:g} h ✓")
+            notes.append(f"Détail : {len(seances)} cours = {heures_detail:g} h ✓ "
+                         f"(une ligne par date sur la facture)")
         else:
             lecture["alerte"] = True
-            notes.append(f"⚠️ Détail : {nb_cours} cours = {heures_detail:g} h, "
-                         f"mais Heures faites = {heures:g} h")
+            notes.append(f"⚠️ Détail : {len(seances)} cours = {heures_detail:g} h, "
+                         f"mais Heures faites = {heures:g} h (facture sur une seule ligne)")
 
     if texte and not notes:
         notes.append("Note libre, non utilisée dans le calcul")
@@ -450,9 +530,26 @@ def convert_notion_profs_to_families(entries, selected_profs=None):
             "notion_mois_label": entry.get("mois_label", ""),
         }
 
+        # Détail daté dans "Détails heures" (ex "* 21 nov - 2h") dont la somme
+        # = Heures faites : une leçon par date, pour que la facture (et la fiche
+        # de paie) montre les dates. Leçon datée = pas de libellé "Mois".
+        # Montants arrondis au centime, la dernière séance absorbe l'arrondi :
+        # le total de la ligne (donc le lien Stripe) ne change pas d'un centime.
+        seances = seances_facturables(entry)
+        if seances:
+            montants = [round(taux_client * minutes / 60, 2) for _, minutes in seances]
+            montants[-1] = round(montants[-1] + montant_total - sum(montants), 2)
+            lessons = [
+                dict(lesson, date=date.strftime("%d.%m.%Y"), duration_min=minutes,
+                     amount=montant, notion_mois_label="")
+                for (date, minutes), montant in zip(seances, montants)
+            ]
+        else:
+            lessons = [lesson]
+
         if safe_id in families:
-            # Famille déjà existante → ajouter la leçon
-            families[safe_id]["lessons"].append(lesson)
+            # Famille déjà existante → ajouter la ou les leçons
+            families[safe_id]["lessons"].extend(lessons)
             families[safe_id]["total_courses"] += montant_total
             # Une seule ligne "Anglais" suffit : facture et mail en anglais
             if entry.get("language") == "en":
@@ -463,7 +560,7 @@ def convert_notion_profs_to_families(entries, selected_profs=None):
                 "family_name": famille,
                 "parent_name": famille,
                 "parent_email": entry["email_client"],
-                "lessons": [lesson],
+                "lessons": lessons,
                 "total_courses": montant_total,
                 "source": "notion_hors_tb",
                 "currency": entry["devise_client"].lower(),
